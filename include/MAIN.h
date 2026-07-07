@@ -54,8 +54,10 @@
 // #include "CRobot/CRobot.h"
 
 #include "RMD_COMMAND.h"
+#include "CMDVEL_CONVERT.h"
 
 #include <yaml-cpp/yaml.h>
+#include <atomic>
 
 #define PI 3.14159265359
 #define PI2 6.28318530718
@@ -89,8 +91,8 @@ volatile bool thread_flag = true;
 volatile bool time_check = false; ///
 // bool cmd_vel_flag = true; // Initially true, will be disabled after 9000 ms.
 
-int32_t left_rpm_command_;
-int32_t right_rpm_command_;
+std::atomic<int32_t> left_rpm_command_{0};
+std::atomic<int32_t> right_rpm_command_{0};
 float wheel_base = 0.35;  // 너비
 float wheel_radius = 0.1; // 바퀴 지름
 float linear_velocity;
@@ -252,6 +254,25 @@ private:
         };
         std::vector<Interface> interfaces;
     };
+
+    // cmd_vel 경로 설정 (joy 경로와 독립)
+    DriveParams drive_params_;
+    double joy_deadzone_ = 0.05;
+    double joy_active_window_s_ = 1.0;
+    double cmdvel_watchdog_s_ = 0.3;
+    DriveParams loadDriveConfig();
+
+    // cmd_vel 수신 경로 상태 (소스 중재: joy > cmd_vel > 정지)
+    rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmdvel_subscriber_;
+    std::atomic<int32_t> auto_left_cmd_{0};
+    std::atomic<int32_t> auto_right_cmd_{0};
+    std::atomic<int64_t> last_cmdvel_ns_{0};
+    std::atomic<int64_t> last_joy_active_ns_{0};
+    void cmdvel_callback(const geometry_msgs::msg::Twist::SharedPtr msg);
+    static int64_t steadyNowNs() {
+      return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
 
     ThreadConfig loadThreadConfig();
     CANConfig loadCANConfig();

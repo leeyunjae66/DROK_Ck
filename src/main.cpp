@@ -25,6 +25,7 @@ MainActiveNode::MainActiveNode() : Node("Main_Active") {
   // Load configurations from YAML
   ThreadConfig thread_config = loadThreadConfig();
   CANConfig can_config = loadCANConfig();
+  drive_params_ = loadDriveConfig();
 
   Publish_timer = this->create_wall_timer(
       10ms, std::bind(&MainActiveNode::publishMessage,
@@ -32,6 +33,9 @@ MainActiveNode::MainActiveNode() : Node("Main_Active") {
   joystick_subscriber_ = this->create_subscription<sensor_msgs::msg::Joy>(
       "joy_vehicle", 10, // 토픽 이름만 "/joy_vehicle"로 변경
       std::bind(&MainActiveNode::joy_callback, this, std::placeholders::_1));
+  cmdvel_subscriber_ = this->create_subscription<geometry_msgs::msg::Twist>(
+      "/cmd_vel", rclcpp::QoS(10).reliable(),
+      std::bind(&MainActiveNode::cmdvel_callback, this, std::placeholders::_1));
 
   command_mode = RPM_COMMAND;
 
@@ -225,6 +229,55 @@ MainActiveNode::CANConfig MainActiveNode::loadCANConfig() {
   return config;
 }
 
+DriveParams MainActiveNode::loadDriveConfig() {
+  DriveParams p;  // 실패 시 헤더 기본값 사용
+  bool k_calibrated = false;
+  try {
+    std::string dir = ament_index_cpp::get_package_share_directory("drokck");
+    YAML::Node y = YAML::LoadFile(dir + "/config/core_config.yaml");
+    if (y["drive_config"]) {
+      auto d = y["drive_config"];
+      if (d["track_gauge_m"])      p.track_gauge_m     = d["track_gauge_m"].as<double>();
+      if (d["sprocket_radius_m"])  p.sprocket_radius_m = d["sprocket_radius_m"].as<double>();
+      if (d["k_cmd_per_radps"])    p.k_cmd_per_radps   = d["k_cmd_per_radps"].as<double>();
+      if (d["k_calibrated"])       k_calibrated        = d["k_calibrated"].as<bool>();
+      if (d["invert_right"])       p.invert_right      = d["invert_right"].as<bool>();
+      if (d["invert_angular"])     p.invert_angular    = d["invert_angular"].as<bool>();
+      if (d["clamp_enabled"])      p.clamp_enabled     = d["clamp_enabled"].as<bool>();
+      if (d["max_track_mps"])      p.max_track_mps     = d["max_track_mps"].as<double>();
+      if (d["max_abs_cmd"])        p.max_abs_cmd       = d["max_abs_cmd"].as<int>();
+      if (d["joy_deadzone"])       joy_deadzone_       = d["joy_deadzone"].as<double>();
+      if (d["joy_active_window_s"]) joy_active_window_s_ = d["joy_active_window_s"].as<double>();
+      if (d["cmdvel_watchdog_s"])  cmdvel_watchdog_s_  = d["cmdvel_watchdog_s"].as<double>();
+    } else {
+      RCLCPP_WARN(this->get_logger(), "drive_config missing - using built-in defaults");
+    }
+  } catch (const std::exception &e) {
+    RCLCPP_ERROR(this->get_logger(), "drive_config load error: %s - using defaults", e.what());
+  }
+  RCLCPP_INFO(this->get_logger(),
+    "[drive_config] gauge=%.4f r=%.3f K=%.1f inv_r=%d inv_w=%d clamp=%d watchdog=%.2fs",
+    p.track_gauge_m, p.sprocket_radius_m, p.k_cmd_per_radps,
+    p.invert_right, p.invert_angular, p.clamp_enabled, cmdvel_watchdog_s_);
+  if (!k_calibrated) {
+    RCLCPP_WARN(this->get_logger(),
+      "K_CMD_PER_RADPS is an UNCALIBRATED placeholder (%.1f). "
+      "Run calibration (docs/Interface-Contract.md) before trusting m/s.",
+      p.k_cmd_per_radps);
+  }
+  return p;
+}
+
+void MainActiveNode::cmdvel_callback(const geometry_msgs::msg::Twist::SharedPtr msg) {
+  TrackCmd cmd = cmdvelToTrackCmd(msg->linear.x, msg->angular.z, drive_params_);
+  auto_left_cmd_.store(cmd.left);
+  auto_right_cmd_.store(cmd.right);
+  last_cmdvel_ns_.store(steadyNowNs());
+  // 1단계 관찰 모드: 수신값과 변환 결과를 전부 로그
+  RCLCPP_INFO(this->get_logger(), "[cmd_vel] v=%.3f w=%.3f -> L=%d R=%d",
+              msg->linear.x, msg->angular.z, cmd.left, cmd.right);
+}
+
 void MainActiveNode::joy_callback(const sensor_msgs::msg::Joy::SharedPtr msg) {
   if (!msg || msg->axes.empty() || msg->buttons.empty() ||
       msg->axes.size() < 8 || msg->buttons.size() < 11) {
@@ -232,6 +285,12 @@ void MainActiveNode::joy_callback(const sensor_msgs::msg::Joy::SharedPtr msg) {
                 "Received empty or insufficient joy message.");
     return;
   }
+  // 조이스틱 활성 판정: deadzone 초과 축 or 플리퍼 버튼 (모드 중재용, joy 수식 불변)
+  const bool joy_input_active =
+      std::fabs(msg->axes[1]) > joy_deadzone_ ||
+      std::fabs(msg->axes[3]) > joy_deadzone_ ||
+      msg->buttons[0] || msg->buttons[1] || msg->buttons[2] || msg->buttons[3];
+  if (joy_input_active) last_joy_active_ns_.store(steadyNowNs());
   // Log the axes and buttons size for debugging
   // RCLCPP_INFO(this->get_logger(), "Received Joy message with axes size: %zu,
   // buttons size: %zu", msg->axes.size(), msg->buttons.size());
@@ -416,8 +475,8 @@ pthread_t MainActiveNode::Thread_init(void *(*thread_func)(void *), void *arg,
   }
   cpu_set_t _cpuset; // Define CPU set variable
   int nproc = sysconf(_SC_NPROCESSORS_ONLN);
-  if (nproc < core) {
-    core = nproc;
+  if (core >= nproc) { // 유효 CPU index는 0..nproc-1 (기존 off-by-one 수정)
+    core = nproc - 1;
   }
   CPU_ZERO(&_cpuset);      // Initialize CPU set
   CPU_SET(core, &_cpuset); // Add 'core' to the set
@@ -458,17 +517,32 @@ void *MainActiveNode::pthread_main() {
     }
     GetState();
 
-    // === Wheel RPM Control ===
+    // === Wheel command source arbitration: joy > cmd_vel > stop ===
+    int32_t final_left = 0, final_right = 0;
+    {
+      const int64_t now_ns = steadyNowNs();
+      const bool joy_recent =
+          (now_ns - last_joy_active_ns_.load()) < (int64_t)(joy_active_window_s_ * 1e9);
+      const int64_t cv_ns = last_cmdvel_ns_.load();
+      const bool cmdvel_fresh =
+          cv_ns != 0 && (now_ns - cv_ns) < (int64_t)(cmdvel_watchdog_s_ * 1e9);
+      if (joy_recent) {                       // 조이스틱 최우선
+        final_left = left_rpm_command_.load();
+        final_right = right_rpm_command_.load();
+        auto_left_cmd_.store(0);              // 수동 개입 시 자율 목표 리셋
+        auto_right_cmd_.store(0);
+      } else if (cmdvel_fresh) {              // 자율(cmd_vel)
+        final_left = auto_left_cmd_.load();
+        final_right = auto_right_cmd_.load();
+        left_rpm_command_.store(0);           // 반대편 잔여값 리셋
+        right_rpm_command_.store(0);
+      }                                        // 둘 다 stale -> 0 (워치독 정지)
+    }
     for (int i = 1; i <= 2; i++) // CAN IDs 5, 6 correspond to index 1~2
     {
-      int left_motorID = 1;  // motorID1 controls left RPM
-      int right_motorID = 2; // motorID2 controls right RPM
-      // Control the right wheel RPM on the current CANable
-      Rmd.RPM_CLOSED_LOOP_CONTROL(cansock[i], right_motorID, right_rpm_command_,
-                                  frame[i]);
-      // Control the left wheel RPM on the current CANable
-      Rmd.RPM_CLOSED_LOOP_CONTROL(cansock[i], left_motorID, left_rpm_command_,
-                                  frame[i]);
+      // motorID 1 = left, motorID 2 = right (각 궤도는 앞뒤 2모터가 같은 명령)
+      Rmd.RPM_CLOSED_LOOP_CONTROL(cansock[i], 2, final_right, frame[i]);
+      Rmd.RPM_CLOSED_LOOP_CONTROL(cansock[i], 1, final_left, frame[i]);
     }
 
     // === Flipper Control ===

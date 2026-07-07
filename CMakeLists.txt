@@ -49,5 +49,12 @@ install(DIRECTORY config/
   DESTINATION share/${PROJECT_NAME}/config
 )
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_cmdvel_convert test/test_cmdvel_convert.cpp)
+  target_include_directories(test_cmdvel_convert PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+endif()
+
 ament_package()
 
